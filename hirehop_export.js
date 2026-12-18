@@ -2,7 +2,7 @@
 /**
  * HireHop → Supabase Jobs Sync
  * -----------------------------
- * 1. Authenticates to HireHop with the API token (password login only as fallback)
+ * 1. Authenticates to HireHop with the API token only (see HireHop auth below)
  * 2. Fetches the Job Income report (1st of previous month → 2040-01-01)
  * 3. Transforms data exactly as the HTML upload function does
  * 4. Upserts into Supabase Jobs table (insert new, update changed, skip unchanged)
@@ -154,37 +154,71 @@ async function login() {
 }
 
 // ── HireHop auth ───────────────────────────────────────────────────────────
-// Preferred: the API token (HIREHOP_TOKEN), sent as token= on every request.
-// A HireHop token is cancelled the moment its user logs in, so while the token
-// works this script must NOT log in — that is what used to break the CRM's
-// "Change Status" and contact-push buttons, which share the same token.
-// The password login is kept only as a fallback: if HireHop refuses the token,
-// the run logs in instead so the sync never stops (and says so in SyncRuns).
-const hhAuth = { mode: HIREHOP_TOKEN ? "token" : "login", jar: null, fellBack: false };
-const HH_AUTH_ERR = /logged out|log ?in|token/i;
+// The syncs use ONLY the API token (HIREHOP_TOKEN), sent as token= on every
+// request. They never log in with the password, because a HireHop login as the
+// token's user cancels that token. That breaks the Portal's "Change Status" and
+// contact-push buttons, and every later run then "falls back" and logs in again,
+// so the token can never recover (the loop that ran from 13 Dec 2026).
+//   • A HireHop error page / outage (5xx, or HTML instead of JSON) is retried —
+//     it is NOT a token refusal. Treating it as one is what started that loop.
+//   • A genuine refusal fails the run loudly (SyncErrors + SyncRuns) so the
+//     token gets replaced, instead of silently logging in.
+//   • Password login is used only when no token is set at all, or when
+//     HIREHOP_ALLOW_PASSWORD_FALLBACK=1 is set deliberately. In login mode a
+//     "logged out" reply (another session took over) triggers a fresh login.
+const ALLOW_PW_FALLBACK = process.env.HIREHOP_ALLOW_PASSWORD_FALLBACK === "1";
+const hhAuth = { mode: HIREHOP_TOKEN ? "token" : "login", jar: null, fellBack: false, relogins: 0 };
+const HH_AUTH_ERR = /logged out|log ?in|token|\[1175\]/i;
+const hhSleep = ms => new Promise(r => setTimeout(r, ms));
+const HH_TOKEN_REFUSED =
+  "HireHop refused the API token (HIREHOP_TOKEN). Generate a new API token in HireHop for the sync user " +
+  "and update HIREHOP_TOKEN in both the GitHub repo secrets (mdbreakspear/dlcevents) and the Supabase " +
+  "Edge Function secrets. The sync does not log in with the password, as that cancels the token.";
 
 async function hhGet(url, referer) {
-  for (;;) {
+  for (let attempt = 1; ; attempt++) {
     if (hhAuth.mode === "login" && !hhAuth.jar) hhAuth.jar = await login();
     const full = hhAuth.mode === "token"
       ? url + (url.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(HIREHOP_TOKEN)
       : url;
     const headers = { "accept": "application/json", "x-requested-with": "XMLHttpRequest", "referer": referer };
     if (hhAuth.mode === "login") headers["cookie"] = cookieStr(hhAuth.jar);
-    const res  = await fetch(full, { headers });
-    const text = await res.text();
 
-    if (hhAuth.mode === "token") {
-      let refused = res.status === 401 || res.status === 403 || text.trim().startsWith("<");
-      if (!refused) {
-        try { const d = JSON.parse(text); refused = !!(d && d.error && HH_AUTH_ERR.test(String(d.error))); } catch (_) {}
-      }
-      if (refused) {
-        if (!HIREHOP_PASS) throw new Error("HireHop refused the API token (HIREHOP_TOKEN) and no password login is configured");
-        console.warn("  ⚠ HireHop refused the API token — falling back to password login for this run");
+    let res, text;
+    try {
+      res  = await fetch(full, { headers });
+      text = await res.text();
+    } catch (e) {
+      if (attempt < 3) { console.warn(`  ⚠ HireHop network error (${e.message}) — retrying`); await hhSleep(5000 * attempt); continue; }
+      throw e;
+    }
+
+    // HireHop outage / error page → retry; never a reason to log in
+    const isHtml = text.trim().startsWith("<");
+    if ((res.status >= 500 || isHtml) && attempt < 3) {
+      console.warn(`  ⚠ HireHop returned ${res.status >= 500 ? "HTTP " + res.status : "a web page"} — retrying`);
+      await hhSleep(5000 * attempt);
+      continue;
+    }
+
+    let authErr = res.status === 401 || res.status === 403;
+    if (!authErr) {
+      try { const d = JSON.parse(text); authErr = !!(d && d.error && HH_AUTH_ERR.test(String(d.error))); } catch (_) {}
+    }
+    if (hhAuth.mode === "token" && (authErr || isHtml)) {
+      if (ALLOW_PW_FALLBACK && HIREHOP_PASS) {
+        console.warn("  ⚠ HireHop refused the API token — HIREHOP_ALLOW_PASSWORD_FALLBACK=1, logging in with the password");
         hhAuth.mode = "login"; hhAuth.fellBack = true;
         continue;
       }
+      throw new Error(isHtml && !authErr
+        ? "HireHop kept returning a web page instead of data (token refused or HireHop down). " + HH_TOKEN_REFUSED
+        : HH_TOKEN_REFUSED);
+    }
+    if (hhAuth.mode === "login" && authErr && hhAuth.relogins < 2) {
+      console.warn("  ⚠ HireHop session was logged out — logging in again");
+      hhAuth.relogins++; hhAuth.jar = null;
+      continue;
     }
     return { res, text };
   }
@@ -454,14 +488,29 @@ function uaeToday() {
   return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Dubai" }).format(new Date());
 }
 
+// HireHop answers the check-in list with error 327 while a job is busy on its
+// side (typically while the warehouse is checking it in). It clears by itself,
+// so it is retried once and then skipped until the next run, not reported as
+// an error. Nothing is changed for that job in the meantime.
+const HH_BUSY_CODES = new Set(["327"]);
+class HireHopBusy extends Error {}
+
 async function fetchCheckInList(jobId) {
   const url = `${HIREHOP_BASE}/modules/scanning/get_check_in_list.php?main_id=${encodeURIComponent(jobId)}&kind=3`;
-  const { res, text } = await hhGet(url, `${HIREHOP_BASE}/job.php?id=${jobId}`);
-  if (res.status !== 200) throw new Error(`check-in list HTTP ${res.status}`);
-  const data = JSON.parse(text);
-  if (data.error) throw new Error(`HireHop error: ${data.error}`);
-  if (!Array.isArray(data.rows)) throw new Error("Unexpected check-in list shape");
-  return data.rows;
+  for (let attempt = 1; ; attempt++) {
+    const { res, text } = await hhGet(url, `${HIREHOP_BASE}/job.php?id=${jobId}`);
+    if (res.status !== 200) throw new Error(`check-in list HTTP ${res.status}`);
+    const data = JSON.parse(text);
+    if (data.error) {
+      if (HH_BUSY_CODES.has(String(data.error).trim())) {
+        if (attempt < 2) { await hhSleep(4000); continue; }
+        throw new HireHopBusy(`HireHop error: ${data.error}`);
+      }
+      throw new Error(`HireHop error: ${data.error}`);
+    }
+    if (!Array.isArray(data.rows)) throw new Error("Unexpected check-in list shape");
+    return data.rows;
+  }
 }
 
 function appendComment(existing, text) {
@@ -471,7 +520,7 @@ function appendComment(existing, text) {
 
 async function syncMissingItems(reportRows) {
   console.log(`\nSyncing missing items (${MD_TABLE})...`);
-  const s = { jobs: 0, inserted: 0, updated: 0, closed: 0, returned: 0, failed: 0 };
+  const s = { jobs: 0, inserted: 0, updated: 0, closed: 0, returned: 0, failed: 0, busy: [] };
 
   // Jobs currently Returned Incomplete in HireHop → company lookup
   const riJobs = new Map();
@@ -560,13 +609,20 @@ async function syncMissingItems(reportRows) {
         s.returned++;
       }
     } catch (e) {
+      if (e instanceof HireHopBusy) {
+        s.busy.push(jobId);
+        console.warn(`  ⏳ Missing items, job ${jobId}: HireHop busy (${e.message}) — will retry next run`);
+        continue;
+      }
+      // Token refused: stop here, main() reports it once for the whole run
+      if (e.message.includes("HIREHOP_TOKEN")) throw e;
       s.failed++;
       console.error(`  ❌ Missing items, job ${jobId}:`, e.message);
       await sbReportSyncError(e.message, `Missing items — job ${jobId}`);
     }
   }
 
-  console.log(`  Jobs checked: ${s.jobs}, new: ${s.inserted}, updated: ${s.updated}, closed: ${s.closed}, returned (invoiced): ${s.returned}, failed: ${s.failed}`);
+  console.log(`  Jobs checked: ${s.jobs}, new: ${s.inserted}, updated: ${s.updated}, closed: ${s.closed}, returned (invoiced): ${s.returned}, failed: ${s.failed}, busy (skipped): ${s.busy.length}`);
   return s;
 }
 
@@ -674,8 +730,9 @@ async function main() {
   await noteFailures(costFailures, "Job costing");
 
   // 2b. Missing items on Returned Incomplete jobs (own try so it can never break the Jobs sync)
+  let md = null;
   try {
-    await syncMissingItems(rows);
+    md = await syncMissingItems(rows);
   } catch (e) {
     console.error("  ❌ Missing items sync:", e.message);
     await sbReportSyncError(e.message, "Missing items sync");
@@ -710,6 +767,7 @@ async function main() {
     summary.failed === 0 ? "success" : "partial",
     summary.failed === 0
       ? `${summary.inserted} inserted, ${summary.updated} updated, ${summary.unchanged} unchanged${hhAuthNote()}`
+        + (md && md.busy.length ? ` · missing-items check skipped (HireHop busy) for job ${md.busy.join(", ")}` : "")
       : `${summary.failed} failed. ${summary.errors[0] || ''}`
   );
 

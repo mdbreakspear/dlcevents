@@ -70,37 +70,71 @@ async function login() {
 }
 
 // ── HireHop auth ───────────────────────────────────────────────────────────
-// Preferred: the API token (HIREHOP_TOKEN), sent as token= on every request.
-// A HireHop token is cancelled the moment its user logs in, so while the token
-// works this script must NOT log in — that is what used to break the CRM's
-// "Change Status" and contact-push buttons, which share the same token.
-// The password login is kept only as a fallback: if HireHop refuses the token,
-// the run logs in instead so the sync never stops (and says so in SyncRuns).
-const hhAuth = { mode: HIREHOP_TOKEN ? "token" : "login", jar: null, fellBack: false };
-const HH_AUTH_ERR = /logged out|log ?in|token/i;
+// The syncs use ONLY the API token (HIREHOP_TOKEN), sent as token= on every
+// request. They never log in with the password, because a HireHop login as the
+// token's user cancels that token. That breaks the Portal's "Change Status" and
+// contact-push buttons, and every later run then "falls back" and logs in again,
+// so the token can never recover (the loop that ran from 13 Dec 2026).
+//   • A HireHop error page / outage (5xx, or HTML instead of JSON) is retried —
+//     it is NOT a token refusal. Treating it as one is what started that loop.
+//   • A genuine refusal fails the run loudly (SyncErrors + SyncRuns) so the
+//     token gets replaced, instead of silently logging in.
+//   • Password login is used only when no token is set at all, or when
+//     HIREHOP_ALLOW_PASSWORD_FALLBACK=1 is set deliberately. In login mode a
+//     "logged out" reply (another session took over) triggers a fresh login.
+const ALLOW_PW_FALLBACK = process.env.HIREHOP_ALLOW_PASSWORD_FALLBACK === "1";
+const hhAuth = { mode: HIREHOP_TOKEN ? "token" : "login", jar: null, fellBack: false, relogins: 0 };
+const HH_AUTH_ERR = /logged out|log ?in|token|\[1175\]/i;
+const hhSleep = ms => new Promise(r => setTimeout(r, ms));
+const HH_TOKEN_REFUSED =
+  "HireHop refused the API token (HIREHOP_TOKEN). Generate a new API token in HireHop for the sync user " +
+  "and update HIREHOP_TOKEN in both the GitHub repo secrets (mdbreakspear/dlcevents) and the Supabase " +
+  "Edge Function secrets. The sync does not log in with the password, as that cancels the token.";
 
 async function hhGet(url, referer) {
-  for (;;) {
+  for (let attempt = 1; ; attempt++) {
     if (hhAuth.mode === "login" && !hhAuth.jar) hhAuth.jar = await login();
     const full = hhAuth.mode === "token"
       ? url + (url.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(HIREHOP_TOKEN)
       : url;
     const headers = { "accept": "application/json", "x-requested-with": "XMLHttpRequest", "referer": referer };
     if (hhAuth.mode === "login") headers["cookie"] = cookieStr(hhAuth.jar);
-    const res  = await fetch(full, { headers });
-    const text = await res.text();
 
-    if (hhAuth.mode === "token") {
-      let refused = res.status === 401 || res.status === 403 || text.trim().startsWith("<");
-      if (!refused) {
-        try { const d = JSON.parse(text); refused = !!(d && d.error && HH_AUTH_ERR.test(String(d.error))); } catch (_) {}
-      }
-      if (refused) {
-        if (!HIREHOP_PASS) throw new Error("HireHop refused the API token (HIREHOP_TOKEN) and no password login is configured");
-        console.warn("  ⚠ HireHop refused the API token — falling back to password login for this run");
+    let res, text;
+    try {
+      res  = await fetch(full, { headers });
+      text = await res.text();
+    } catch (e) {
+      if (attempt < 3) { console.warn(`  ⚠ HireHop network error (${e.message}) — retrying`); await hhSleep(5000 * attempt); continue; }
+      throw e;
+    }
+
+    // HireHop outage / error page → retry; never a reason to log in
+    const isHtml = text.trim().startsWith("<");
+    if ((res.status >= 500 || isHtml) && attempt < 3) {
+      console.warn(`  ⚠ HireHop returned ${res.status >= 500 ? "HTTP " + res.status : "a web page"} — retrying`);
+      await hhSleep(5000 * attempt);
+      continue;
+    }
+
+    let authErr = res.status === 401 || res.status === 403;
+    if (!authErr) {
+      try { const d = JSON.parse(text); authErr = !!(d && d.error && HH_AUTH_ERR.test(String(d.error))); } catch (_) {}
+    }
+    if (hhAuth.mode === "token" && (authErr || isHtml)) {
+      if (ALLOW_PW_FALLBACK && HIREHOP_PASS) {
+        console.warn("  ⚠ HireHop refused the API token — HIREHOP_ALLOW_PASSWORD_FALLBACK=1, logging in with the password");
         hhAuth.mode = "login"; hhAuth.fellBack = true;
         continue;
       }
+      throw new Error(isHtml && !authErr
+        ? "HireHop kept returning a web page instead of data (token refused or HireHop down). " + HH_TOKEN_REFUSED
+        : HH_TOKEN_REFUSED);
+    }
+    if (hhAuth.mode === "login" && authErr && hhAuth.relogins < 2) {
+      console.warn("  ⚠ HireHop session was logged out — logging in again");
+      hhAuth.relogins++; hhAuth.jar = null;
+      continue;
     }
     return { res, text };
   }
