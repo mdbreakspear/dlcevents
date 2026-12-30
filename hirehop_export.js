@@ -79,6 +79,7 @@ const STATUS_MAP = {
   "1":    "Provisional",
   "2":    "Confirmed",
   "3":    "Prepped",
+  "4":    "Prepped",            // DLC treats code 4 as Prepped
   "5":    "Dispatched",
   "6":    "Returned Incomplete",
   "7":    "Returned",
@@ -92,7 +93,6 @@ const STATUS_MAP = {
   "10.6": "Lost - Other",
   "11":   "Missing Equipment",
   // Unconfirmed — verify against live jobs in these states:
-  // "4":   "Invoiced",        // ?
   // "4.5": "Part Paid",       // ?
   // "6":   "Paid",            // ? (conflicts with Returned Incomplete above if same code)
   // "8":   "Lost - No reply", // ?
